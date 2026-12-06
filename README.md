@@ -6,6 +6,12 @@ The REST API for **My Moments**, the Expo / React Native app in the sibling `my-
 
 Today the My Moments app keeps all of its data on the phone, in AsyncStorage. If you delete the app or change phones, your data is gone, and nothing is shared between devices. This API will store that data on a server instead, so it can be backed up and synced across devices. It will also call third-party services for the app.
 
+Accounts are optional. The app keeps working on the device without one. Signing in adds three things:
+
+- backing up data
+- syncing between devices
+- sentiment analysis of Journal entries (only for users who turn it on)
+
 The app has five tabs. The API will support each one:
 
 | App feature | What the app stores today (AsyncStorage) | What the API will provide |
@@ -33,13 +39,33 @@ None of these exist yet. They are a starting point for discussion and will chang
 | `GET /api/v1/tasks` | List tasks |
 | `POST /api/v1/tasks`, `PATCH /api/v1/tasks/:id`, `DELETE /api/v1/tasks/:id` | Add, update (e.g. complete) and delete a task |
 | `GET /api/v1/matches`, `POST /api/v1/matches` | List and record game results |
-| `GET /api/v1/settings`, `PUT /api/v1/settings` | Fetch and save theme settings |
+| `GET /api/v1/settings`, `PUT /api/v1/settings` | Fetch and save settings: theme, and `sentimentOptIn` |
+| `GET /api/v1/sentiment?from=YYYY-MM-DD&to=YYYY-MM-DD` | Sentiment results for Journal entries in a date range (opted-in users only) |
 
-Still to decide:
+### Decisions
 
-- **Authentication.** The app has no sign-in today, and every endpoint above needs to know whose data it is serving. One option is Firebase Authentication or Google Identity Platform, which fit well with Cloud Run.
-- **Database.** Firestore is the simplest fit for this data on GCP. Cloud SQL is the alternative if we want a relational database.
-- **Offline use.** The app should keep working offline and sync when it reconnects, so the app needs a plan for resolving conflicts between edits made on different devices.
+- **Sign-in:** Firebase Authentication with Google and email/password, with email verification.
+  - Firebase handles sign-up, so this API has no registration endpoints.
+  - The app sends a Firebase ID token as `Authorization: Bearer <token>`, and the API verifies it with `firebase-admin`.
+  - Only `/api/v1/*` routes need a token.
+- **Database:** [Firestore with MongoDB compatibility](https://docs.cloud.google.com/firestore/mongodb-compatibility/docs/overview).
+  - Cloud Run connects with its own service account (IAM), so there is no IP allowlist, VPC or NAT to set up.
+  - It uses the MongoDB Node.js driver, with `retryWrites=false`, which the service requires. That keeps a move to MongoDB Atlas possible later.
+- **Encryption:** this API encrypts sensitive fields itself before saving them. A leaked database or backup then shows only ciphertext.
+  - Fields encrypted: `journal`, `gratitude`, `great`, `affirmation`, and sentiment results.
+  - Each user has an AES-256-GCM data key, wrapped by a Google Cloud KMS key. Deleting that key makes all of the user's data unreadable, including in backups.
+  - `userId` and dates stay unencrypted so they can be queried.
+  - The data is not end-to-end encrypted, because the backend has to read journal text to analyse it.
+- **Sentiment analysis:** a separate, private Cloud Run service.
+  - When an opted-in user saves a Journal entry, the API publishes a Pub/Sub message holding only the user id and date.
+  - The service decrypts the entry and sends only its text to the Claude API (`claude-opus-5-5`, structured JSON output).
+  - It stores the result encrypted. Turning the setting off deletes the results.
+
+### Open questions
+
+- **Sign in with Apple:** the App Store requires an equivalent privacy-focused sign-in, in practice Sign in with Apple, when an app offers Google sign-in. Decide before the first App Store submission.
+- **Anthropic data retention:** check Anthropic's data retention terms for API requests, and whether Zero Data Retention is needed for journal text. Mention Claude in the privacy policy.
+- **Offline use:** the app should keep working offline and sync when it reconnects, so it needs a rule for resolving conflicts between edits made on different devices.
 
 ## What exists today
 
@@ -92,7 +118,7 @@ The tests use [Jest](https://jestjs.io/), the same test runner as the mobile app
 
 ## Project layout
 
-```
+```text
 src/
   app.js        builds the Express app: middleware, routes, error handling
   server.js     entry point: reads PORT, starts listening, shuts down on SIGTERM
